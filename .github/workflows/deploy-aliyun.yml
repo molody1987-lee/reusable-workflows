@@ -186,7 +186,7 @@ jobs:
           fi
           echo "Rollout completed."
 
-      # 主动探活：绕过 kubectl 的判定，直接 HTTP 检查应用健康
+      # 主动探活：用 port-forward + curl，避免依赖精简 JRE 镜像内是否带 wget
       - name: Verify deployment health
         shell: bash
         run: |
@@ -194,14 +194,17 @@ jobs:
           APP="${{ steps.app.outputs.name }}"
           PORT="${{ inputs.health-port }}"
           echo "Probing application readiness on port $PORT..."
+          kubectl port-forward deployment/$APP 18080:$PORT > /tmp/port-forward.log 2>&1 &
+          PF_PID=$!
+          trap 'kill $PF_PID 2>/dev/null || true' EXIT
           for i in $(seq 1 18); do
-            STATUS=$(kubectl exec deploy/$APP -- \
-              wget -qO- --timeout=3 "http://localhost:$PORT/actuator/health/readiness" 2>/dev/null || echo "")
+            STATUS=$(curl -s --max-time 3 http://127.0.0.1:18080/actuator/health/readiness || true)
             echo "  attempt $i: $STATUS"
             echo "$STATUS" | grep -q '"status":"UP"' && { echo "OK: application is READY"; exit 0; }
             sleep 5
           done
           echo "ERROR: health check did not return UP within 90s"
+          cat /tmp/port-forward.log || true
           kubectl logs deploy/$APP --tail=100
           kubectl describe pod -l app=$APP
           exit 1
