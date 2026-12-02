@@ -10,6 +10,38 @@ on:
         required: false
         type: string
         default: ''
+      # 单服务仓库可留空：默认从 config-path 指向的 application.yml 读取 spring.application.name
+      # 单仓库多服务时必须由调用方传入，例如 erp-order
+      app-name:
+        required: false
+        type: string
+        default: ''
+      config-path:
+        required: false
+        type: string
+        default: 'src/main/resources/application.yml'
+      dockerfile:
+        required: false
+        type: string
+        default: 'Dockerfile'
+      build-context:
+        required: false
+        type: string
+        default: '.'
+      health-port:
+        required: false
+        type: string
+        default: '8080'
+      # 可选：K8s 清单路径；提供时先 envsubst 再 kubectl apply（用于首次部署）
+      manifest-path:
+        required: false
+        type: string
+        default: ''
+      # 可选：数据库 schema 名；提供时用 DB_HOST + schema 拼出 JDBC URL
+      db-schema:
+        required: false
+        type: string
+        default: ''
     secrets:
       ALIYUN_ROLE_ARN:
         required: true
@@ -21,6 +53,8 @@ on:
         required: true
       ALIYUN_KUBECONFIG:
         required: true
+      DB_HOST:
+        required: false
       DB_URL:
         required: false
       DB_USERNAME:
@@ -46,28 +80,25 @@ jobs:
           role-to-assume: ${{ secrets.ALIYUN_ROLE_ARN }}
           oidc-provider-arn: acs:ram::1175150067325716:oidc-provider/github_molody_lee
           audience: sts.aliyuncs.com
-      # 下载 命令行工具 yaml2env
-      - name: Cache yaml2env binary
-        id: cache-yaml2env
-        uses: actions/cache@v4
-        with:
-          path: ~/go/bin/yaml2env
-          key: ${{ runner.os }}-yaml2env
 
-      - name: Install yaml2env
-        if: steps.cache-yaml2env.outputs.cache-hit != 'true'
-        run: go install github.com/huberp/yaml2env@latest
-
-      - name: Add Go bin to PATH
-        run: echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
-
-      - name: Load config into environment
-        run: yaml2env ./src/main/resources/application.yml --set
-
-      - name: Use application name
+      # 解析应用名：优先用入参，兼容原有单服务仓库从 application.yml 读取
+      - name: Resolve application name
+        id: app
+        shell: bash
         run: |
-          # yaml2env 通常会将嵌套键转换为类似 SPRING_APPLICATION_NAME 的格式
-          echo "Spring App Name: $SPRING_APPLICATION_NAME"
+          set -euo pipefail
+          if [ -n "${{ inputs.app-name }}" ]; then
+            NAME="${{ inputs.app-name }}"
+          else
+            go install github.com/huberp/yaml2env@latest
+            NAME="$("$(go env GOPATH)/bin/yaml2env" "./${{ inputs.config-path }}" | sed -n 's/^SPRING_APPLICATION_NAME=//p' | head -1)"
+          fi
+          if [ -z "$NAME" ]; then
+            echo "ERROR: 无法确定应用名，请传入 app-name 或检查 ${{ inputs.config-path }}"
+            exit 1
+          fi
+          echo "Resolved application name: $NAME"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
 
       # 登录 ACR（个人版必须用固定密码）
       - name: Login to ACR
@@ -76,12 +107,13 @@ jobs:
             --username=${{ secrets.ACR_USERNAME }} \
             --password-stdin ${{ secrets.ACR_REGISTRY }}
 
-      # 构建并推送镜像
+      # 构建并推送镜像（支持子目录 Dockerfile 与自定义构建上下文）
       - name: Build and Push Docker Image
         run: |
-          IMAGE=${{ secrets.ACR_REGISTRY }}/molody1987_lee/$SPRING_APPLICATION_NAME:${{ github.sha }}
-          docker build -t $IMAGE .
-          docker push $IMAGE
+          IMAGE=${{ secrets.ACR_REGISTRY }}/molody1987_lee/${{ steps.app.outputs.name }}:${{ github.sha }}
+          docker build -f "${{ inputs.dockerfile }}" -t "$IMAGE" "${{ inputs.build-context }}"
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
 
       # 配置 kubectl
       - name: Set up kubectl
@@ -90,41 +122,65 @@ jobs:
           echo "${{ secrets.ALIYUN_KUBECONFIG }}" > $HOME/.kube/config
           chmod 600 $HOME/.kube/config
 
-      # 部署
-      - name: Deploy to ACK
-        env:
-          IMAGE: ${{ secrets.ACR_REGISTRY }}/molody1987_lee/${{env.SPRING_APPLICATION_NAME}}:${{ github.sha }}
-          ENVIRONMENT: ${{ inputs.environment }}
-          PROFILE_OVERRIDE: ${{ inputs.spring-profiles-active }}
-          DB_URL: ${{ secrets.DB_URL }}
-          DB_USERNAME: ${{ secrets.DB_USERNAME }}
-          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+      # 解析 profile 与数据源，写入后续步骤可用的环境变量
+      - name: Resolve runtime environment
+        shell: bash
         run: |
-          # profile 优先级：显式 override > 按 environment 映射
-          if [ -n "$PROFILE_OVERRIDE" ]; then
-            SPRING_PROFILES_ACTIVE="$PROFILE_OVERRIDE"
+          set -euo pipefail
+          if [ -n "${{ inputs.spring-profiles-active }}" ]; then
+            PROFILE="${{ inputs.spring-profiles-active }}"
           else
-            case "$ENVIRONMENT" in
-              production) SPRING_PROFILES_ACTIVE=prod ;;
-              staging)    SPRING_PROFILES_ACTIVE=staging ;;
-              *)          SPRING_PROFILES_ACTIVE="$ENVIRONMENT" ;;
+            case "${{ inputs.environment }}" in
+              production) PROFILE=prod ;;
+              staging)    PROFILE=staging ;;
+              *)          PROFILE="${{ inputs.environment }}" ;;
             esac
           fi
-          echo "resolved SPRING_PROFILES_ACTIVE=$SPRING_PROFILES_ACTIVE (environment=$ENVIRONMENT)"
 
-          # 1) 设置镜像和环境变量
-          kubectl set image deployment/$SPRING_APPLICATION_NAME $SPRING_APPLICATION_NAME="$IMAGE"
-          kubectl set env deployment/$SPRING_APPLICATION_NAME \
-            SPRING_PROFILES_ACTIVE="$SPRING_PROFILES_ACTIVE" \
-            SPRING_DATASOURCE_URL="$DB_URL" \
-            SPRING_DATASOURCE_USERNAME="$DB_USERNAME" \
-            SPRING_DATASOURCE_PASSWORD="$DB_PASSWORD"
+          if [ -n "${{ inputs.db-schema }}" ]; then
+            DB_URL="jdbc:mysql://${{ secrets.DB_HOST }}:3306/${{ inputs.db-schema }}?useUnicode=true&characterEncoding=utf8mb4&serverTimezone=Asia/Shanghai"
+          else
+            DB_URL="${{ secrets.DB_URL }}"
+          fi
 
-          # 2) 等待滚动更新完成，显式检查退出码（避开 kubectl 超时返回 0 的 bug）
+          {
+            echo "SPRING_PROFILES_ACTIVE=$PROFILE"
+            echo "DB_URL=$DB_URL"
+            echo "DB_USERNAME=${{ secrets.DB_USERNAME }}"
+            echo "DB_PASSWORD=${{ secrets.DB_PASSWORD }}"
+          } >> "$GITHUB_ENV"
+          echo "resolved SPRING_PROFILES_ACTIVE=$PROFILE (environment=${{ inputs.environment }})"
+
+      # 可选：首次部署时应用清单，保证 Deployment/Service 存在
+      - name: Apply Kubernetes manifests
+        if: inputs.manifest-path != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          envsubst < "${{ inputs.manifest-path }}" | kubectl apply -f -
+
+      # 部署：更新镜像与运行时环境变量
+      - name: Deploy to ACK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="${{ steps.app.outputs.name }}"
+          kubectl set image deployment/$APP $APP="$IMAGE"
+
+          if [ -n "$DB_URL" ]; then
+            kubectl set env deployment/$APP \
+              SPRING_PROFILES_ACTIVE="$SPRING_PROFILES_ACTIVE" \
+              SPRING_DATASOURCE_URL="$DB_URL" \
+              SPRING_DATASOURCE_USERNAME="$DB_USERNAME" \
+              SPRING_DATASOURCE_PASSWORD="$DB_PASSWORD"
+          else
+            kubectl set env deployment/$APP SPRING_PROFILES_ACTIVE="$SPRING_PROFILES_ACTIVE"
+          fi
+
           echo "Waiting for rollout..."
-          if ! kubectl rollout status deployment/$SPRING_APPLICATION_NAME --timeout=180s; then
+          if ! kubectl rollout status deployment/$APP --timeout=180s; then
             echo "ERROR: rollout failed or timed out"
-            kubectl describe deployment $SPRING_APPLICATION_NAME
+            kubectl describe deployment $APP
             kubectl get pods -o wide
             exit 1
           fi
@@ -132,16 +188,20 @@ jobs:
 
       # 主动探活：绕过 kubectl 的判定，直接 HTTP 检查应用健康
       - name: Verify deployment health
+        shell: bash
         run: |
-          echo "Probing application readiness..."
+          set -euo pipefail
+          APP="${{ steps.app.outputs.name }}"
+          PORT="${{ inputs.health-port }}"
+          echo "Probing application readiness on port $PORT..."
           for i in $(seq 1 18); do
-            STATUS=$(kubectl exec deploy/$SPRING_APPLICATION_NAME -- \
-              wget -qO- --timeout=3 http://localhost:8080/actuator/health/readiness 2>/dev/null || echo "")
+            STATUS=$(kubectl exec deploy/$APP -- \
+              wget -qO- --timeout=3 "http://localhost:$PORT/actuator/health/readiness" 2>/dev/null || echo "")
             echo "  attempt $i: $STATUS"
             echo "$STATUS" | grep -q '"status":"UP"' && { echo "OK: application is READY"; exit 0; }
             sleep 5
           done
           echo "ERROR: health check did not return UP within 90s"
-          kubectl logs deploy/$SPRING_APPLICATION_NAME --tail=100
-          kubectl describe pod -l app=$SPRING_APPLICATION_NAME
+          kubectl logs deploy/$APP --tail=100
+          kubectl describe pod -l app=$APP
           exit 1
